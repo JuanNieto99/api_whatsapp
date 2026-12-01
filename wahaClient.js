@@ -130,6 +130,38 @@ async function logout(session) {
   }
 }
 
+// Elimina la sesión POR COMPLETO en WAHA (la detiene, borra su autenticación y
+// su configuración): desaparece del listado y volver a usar ese número exige
+// crear la sesión de nuevo y re-escanear el QR. 404 cuenta como éxito (ya no existe).
+async function deleteSession(session) {
+  const s = sess(session);
+  const res = await wahaFetch(`/api/sessions/${s}`, { method: 'DELETE' });
+  if (!res.ok && res.status !== 404) {
+    throw new Error(`WAHA delete ${res.status}: ${await res.text()}`);
+  }
+}
+
+// Renombra una sesión. WAHA NO tiene rename nativo (el nombre es el identificador y
+// la autenticación se guarda bajo ese nombre en el volumen), así que se implementa
+// recreando: crea/arranca la sesión con el nombre NUEVO y borra la VIEJA. Por eso NO
+// preserva la vinculación — una sesión que estaba logueada deberá re-escanear el QR
+// con el nombre nuevo. Se crea primero (si falla, no se borra la vieja).
+async function renameSession(oldName, newName) {
+  const o = sess(oldName);
+  const n = sess(newName);
+  if (o === n) return;
+  const res = await wahaFetch('/api/sessions', {
+    method: 'POST',
+    body: JSON.stringify({ name: n, start: true }),
+  });
+  // 201/200 = creada; 422/409 = ya existía: en ese caso abortamos para no pisarla.
+  if (res.status === 422 || res.status === 409) {
+    throw new Error(`Ya existe una sesión llamada "${n}"`);
+  }
+  if (!res.ok) throw new Error(`WAHA rename(create) ${res.status}: ${await res.text()}`);
+  await deleteSession(o);
+}
+
 // QR como dataURL (data:image/png;base64,...). Devuelve null si no hay QR
 // disponible (p.ej. la sesión ya está WORKING o aún no arrancó).
 async function getQrDataUrl(session) {
@@ -191,6 +223,8 @@ module.exports = {
   ensureStarted,
   stop,
   logout,
+  deleteSession,
+  renameSession,
   getQrDataUrl,
   sendText,
   sendMedia,

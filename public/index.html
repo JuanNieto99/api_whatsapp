@@ -90,6 +90,14 @@
     }
     .overlay.visible { display: grid; }
     .overlay .card { width: 100%; max-width: 360px; }
+    @keyframes modal-in { from { opacity: 0; transform: translateY(10px) scale(.97); } to { opacity: 1; transform: none; } }
+    .overlay.visible .card { animation: modal-in .18s ease; }
+    @media (prefers-reduced-motion: reduce) { .overlay.visible .card { animation: none; } }
+    /* Modal propio (reemplaza confirm/prompt/alert del navegador) */
+    .modal { max-width: 400px; }
+    .modal p { margin: 0 0 4px; }
+    .modal .row { justify-content: flex-end; }
+    .btn.danger-solid { background: var(--danger); border-color: transparent; color: #2a070d; }
     .tokenrow { display: flex; gap: 8px; align-items: center; }
     .tokenrow code { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 9px 10px; }
   </style>
@@ -157,6 +165,8 @@
           <button id="btnConnect" class="btn">Conectar</button>
           <button id="btnDisconnect" class="btn">Detener</button>
           <button id="btnLogout" class="btn danger">Cerrar sesión</button>
+          <button id="btnRename" class="btn" title="Cambiar el nombre de la sesión">Renombrar</button>
+          <button id="btnDelete" class="btn danger" title="Borra la sesión por completo (desaparece de la lista)">Eliminar sesión</button>
         </div>
       </section>
 
@@ -186,8 +196,24 @@
       <ul id="log"><li class="t">Sin envíos aún.</li></ul>
     </div>
 
+    <!-- Modal propio: confirmaciones, prompts y avisos (en vez de los del navegador) -->
+    <div id="modalOverlay" class="overlay" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <form id="modalCard" class="card modal">
+        <h2 id="modalTitle"></h2>
+        <p id="modalMsg" class="hint"></p>
+        <input id="modalInput" style="display:none" autocomplete="off" />
+        <div id="modalErr" class="result"></div>
+        <div class="row">
+          <button type="button" id="modalCancel" class="btn">Cancelar</button>
+          <button type="submit" id="modalOk" class="btn primary">Aceptar</button>
+        </div>
+      </form>
+    </div>
+
     <footer>
-      Rutas de la API: <code>/sessions</code> · <code>/status</code> · <code>/qr</code> ·
+      Rutas de la API: <code>/sessions</code> · <code>DELETE /sessions/:name</code> ·
+      <code>PATCH /sessions/:name</code> ·
+      <code>/status</code> · <code>/qr</code> ·
       <code>/connect</code> · <code>/disconnect</code> · <code>/logout</code> ·
       <code>/send-message</code> · <code>/send-message-get</code>
       — todas aceptan <code>?session=</code>.
@@ -217,7 +243,59 @@
       return fetch(url, opts);
     }
 
+    // --- Modal propio (reemplaza confirm/prompt/alert del navegador) ---------
+    // modal.confirm({...}) -> Promise<bool> · modal.prompt({...}) -> Promise<string|null>
+    // modal.alert({...}) -> Promise. `validate(valor)` devuelve un mensaje de error
+    // para mantener el prompt abierto, o null/'' si el valor sirve.
+    const modal = (() => {
+      const ov = $('modalOverlay'), input = $('modalInput'), err = $('modalErr');
+      let resolver = null, mode = 'confirm', validate = null;
+
+      function open(opts) {
+        mode = opts.mode; validate = opts.validate || null;
+        $('modalTitle').textContent = opts.title || '';
+        $('modalMsg').textContent = opts.message || '';
+        err.className = 'result'; err.textContent = '';
+        input.style.display = mode === 'prompt' ? '' : 'none';
+        input.value = opts.value || ''; input.placeholder = opts.placeholder || '';
+        $('modalCancel').style.display = mode === 'alert' ? 'none' : '';
+        const ok = $('modalOk');
+        ok.textContent = opts.okLabel || (mode === 'alert' ? 'Entendido' : 'Aceptar');
+        ok.className = 'btn ' + (opts.danger ? 'danger-solid' : 'primary');
+        ov.classList.add('visible');
+        setTimeout(() => (mode === 'prompt' ? input : ok).focus(), 0);
+        return new Promise((resolve) => { resolver = resolve; });
+      }
+      function close(result) {
+        ov.classList.remove('visible');
+        const r = resolver; resolver = null;
+        if (r) r(result);
+      }
+      $('modalCard').onsubmit = (e) => {
+        e.preventDefault();
+        if (mode !== 'prompt') return close(true);
+        const valor = input.value.trim();
+        const problema = validate && validate(valor);
+        if (problema) { err.className = 'result err'; err.textContent = problema; input.focus(); return; }
+        close(valor);
+      };
+      $('modalCancel').onclick = () => close(mode === 'confirm' ? false : null);
+      ov.addEventListener('mousedown', (e) => { if (e.target === ov) $('modalCancel').click(); });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && ov.classList.contains('visible')) $('modalCancel').click();
+      });
+
+      return {
+        confirm: (o) => open({ ...o, mode: 'confirm' }).then((r) => r === true),
+        prompt: (o) => open({ ...o, mode: 'prompt' }),
+        alert: (o) => open({ ...o, mode: 'alert' }),
+      };
+    })();
+
     // --- Sesiones -----------------------------------------------------------
+    let sessionStatus = {}; // nombre -> estado WAHA (WORKING, FAILED, ...)
+    let lastSessionsKey = '';
+
     async function loadSessions() {
       try {
         const r = await api('/sessions');
@@ -225,12 +303,24 @@
         const j = await r.json();
         const sel = $('sessionSel');
         const prev = sel.value;
-        const names = (j.sessions || []).map((s) => s.name).filter(Boolean);
+        const lista = (j.sessions || []).filter((s) => s && s.name);
+        sessionStatus = {};
+        lista.forEach((s) => { sessionStatus[s.name] = s.status || null; });
+        const names = lista.map((s) => s.name);
         if (!names.includes('default')) names.unshift('default');
-        sel.innerHTML = names.map((n) => `<option value="${n}">${n}</option>`).join('');
-        // conservar selección previa o la guardada
-        const saved = localStorage.getItem('wa_session');
-        sel.value = names.includes(prev) ? prev : (names.includes(saved) ? saved : 'default');
+        // re-dibujar el combo solo si cambió algo (si no, el poll lo cerraría al abrirlo)
+        const key = names.map((n) => n + ':' + (sessionStatus[n] || '')).join('|');
+        if (key !== lastSessionsKey) {
+          lastSessionsKey = key;
+          sel.innerHTML = names.map((n) => {
+            const st = sessionStatus[n];
+            const extra = st && st !== 'WORKING' ? ' — ' + st : '';
+            return `<option value="${n}">${n}${extra}</option>`;
+          }).join('');
+          // conservar selección previa o la guardada
+          const saved = localStorage.getItem('wa_session');
+          sel.value = names.includes(prev) ? prev : (names.includes(saved) ? saved : 'default');
+        }
       } catch { /* se reintenta en el próximo poll */ }
     }
 
@@ -255,6 +345,7 @@
 
     function paintStatus() {
       const dot = $('dot'), state = $('state'), hint = $('hint');
+      const st = sessionStatus[currentSession()];
       dot.className = 'dot';
       if (ready === true) {
         dot.classList.add('on'); state.textContent = 'Conectado — ' + currentSession();
@@ -262,6 +353,10 @@
       } else if (ready === null) {
         dot.classList.add('off'); state.textContent = 'Sin respuesta del servidor';
         hint.textContent = 'No se pudo consultar el estado. Reintentando…';
+      } else if (st === 'FAILED') {
+        dot.classList.add('off'); state.textContent = 'Falló la conexión — ' + currentSession();
+        hint.textContent = 'El motor no pudo conectar esta sesión con WhatsApp (estado FAILED). ' +
+          'Probá «Conectar»; si vuelve a fallar, el motor WAHA del servidor necesita actualización.';
       } else {
         dot.classList.add('wait'); state.textContent = 'Esperando vinculación — ' + currentSession();
         hint.textContent = 'Escaneá el QR con el teléfono de esta sesión para conectar.';
@@ -285,16 +380,83 @@
     $('btnConnect').onclick = async () => { await api('/connect', { method: 'POST' }); setTimeout(refreshStatus, 800); };
     $('btnDisconnect').onclick = async () => { await api('/disconnect', { method: 'POST' }); setTimeout(refreshStatus, 800); };
     $('btnLogout').onclick = async () => {
-      if (!confirm('¿Cerrar sesión "' + currentSession() + '"? Vas a tener que escanear el QR de nuevo.')) return;
+      const ok = await modal.confirm({
+        title: 'Cerrar sesión de WhatsApp',
+        message: 'Se desvincula el número de la sesión "' + currentSession() +
+          '" y vas a tener que escanear el QR de nuevo para usarla.',
+        okLabel: 'Cerrar sesión', danger: true,
+      });
+      if (!ok) return;
       await api('/logout', { method: 'POST' }); setTimeout(refreshStatus, 800);
     };
 
+    $('btnDelete').onclick = async () => {
+      const name = currentSession();
+      const ok = await modal.confirm({
+        title: 'Eliminar sesión',
+        message: 'Se elimina la sesión "' + name + '" por completo (vinculación incluida) y ' +
+          'desaparece de la lista. Para volver a usar ese número habrá que crear la sesión ' +
+          'de nuevo y escanear el QR.',
+        okLabel: 'Eliminar', danger: true,
+      });
+      if (!ok) return;
+      const r = await api('/sessions/' + encodeURIComponent(name), { method: 'DELETE' });
+      if (r.status === 401) { markAuthNeeded(); return; }
+      if (!r.ok) {
+        const j = await r.json().catch(() => ({}));
+        await modal.alert({ title: 'No se pudo eliminar la sesión', message: j.error || ('Error ' + r.status) });
+        return;
+      }
+      if (localStorage.getItem('wa_session') === name) localStorage.removeItem('wa_session');
+      await loadSessions();
+      refreshStatus();
+    };
+
+    $('btnRename').onclick = async () => {
+      const actual = currentSession();
+      const nuevo = await modal.prompt({
+        title: 'Renombrar sesión',
+        message: 'Nuevo nombre para "' + actual + '". Solo letras, dígitos, "_" y "-". ' +
+          'Ojo: renombrar recrea la sesión; si estaba vinculada vas a tener que escanear el QR de nuevo.',
+        value: actual, placeholder: actual, okLabel: 'Renombrar', danger: true,
+        validate: (v) => {
+          if (!v) return 'Escribí un nombre.';
+          if (!/^[A-Za-z0-9_-]+$/.test(v)) return 'Nombre inválido: solo letras, dígitos, "_" y "-".';
+          if (v === actual) return 'Es el mismo nombre.';
+          if (v === 'default' || sessionStatus[v] !== undefined) return 'Ya existe una sesión con ese nombre.';
+          return '';
+        },
+      });
+      if (nuevo === null) return;
+      const r = await api('/sessions/' + encodeURIComponent(actual), { method: 'PATCH', body: { newName: nuevo } });
+      if (r.status === 401) { markAuthNeeded(); return; }
+      if (!r.ok) {
+        const j = await r.json().catch(() => ({}));
+        await modal.alert({ title: 'No se pudo renombrar la sesión', message: j.error || ('Error ' + r.status) });
+        return;
+      }
+      localStorage.setItem('wa_session', nuevo);
+      await loadSessions();
+      $('sessionSel').value = nuevo;
+      refreshStatus();
+    };
+
     $('btnNewSession').onclick = async () => {
-      const name = (prompt('Nombre de la nueva sesión (ej: tienda2). Solo letras, dígitos, "_" y "-":') || '').trim();
-      if (!name) return;
-      if (!/^[A-Za-z0-9_-]+$/.test(name)) { alert('Nombre inválido.'); return; }
+      const name = await modal.prompt({
+        title: 'Nueva sesión',
+        message: 'Nombre de la nueva sesión (ej: tienda2). Solo letras, dígitos, "_" y "-".',
+        placeholder: 'tienda2', okLabel: 'Crear',
+        validate: (v) => !v ? 'Escribí un nombre.'
+          : (/^[A-Za-z0-9_-]+$/.test(v) ? '' : 'Nombre inválido: solo letras, dígitos, "_" y "-".'),
+      });
+      if (name === null) return;
       const r = await api('/sessions', { method: 'POST', body: { name } });
       if (r.status === 401) { markAuthNeeded(); return; }
+      if (!r.ok) {
+        const j = await r.json().catch(() => ({}));
+        await modal.alert({ title: 'No se pudo crear la sesión', message: j.error || ('Error ' + r.status) });
+        return;
+      }
       localStorage.setItem('wa_session', name);
       await loadSessions();
       $('sessionSel').value = name;
@@ -339,7 +501,13 @@
     }
 
     $('btnRotate').onclick = async () => {
-      if (!confirm('¿Rotar el token? Los consumidores van a tener que volver a loguearse para obtener el nuevo.')) return;
+      const ok = await modal.confirm({
+        title: 'Rotar el token de API',
+        message: 'Se genera un token nuevo y el actual deja de servir: los consumidores van a ' +
+          'tener que volver a loguearse para obtenerlo.',
+        okLabel: 'Rotar token', danger: true,
+      });
+      if (!ok) return;
       const r = await api('/rotate-token', { method: 'POST' });
       if (r.status === 401) { markAuthNeeded(); return; }
       const j = await r.json();
@@ -392,7 +560,7 @@
       await loadToken();
       await loadSessions();
       await refreshStatus();
-      setInterval(refreshStatus, 3000);
+      setInterval(() => { loadSessions(); refreshStatus(); }, 3000);
     })();
   </script>
 </body>

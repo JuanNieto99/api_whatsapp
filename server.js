@@ -9,8 +9,10 @@
  *      si no se envía, operan sobre la sesión por defecto (compat total).
  *   B) Web UI en '/' — página para gestionar varias sesiones (QR, estado, envío).
  *
- * MULTI-SESIÓN: además de la fachada, expone GET /sessions (listar con estado) y
- * POST /sessions (crear/arrancar una sesión). El resto de rutas elige la sesión
+ * MULTI-SESIÓN: además de la fachada, expone GET /sessions (listar con estado),
+ * POST /sessions (crear/arrancar una sesión), DELETE /sessions/:name (eliminarla
+ * por completo, auth incluida) y PATCH /sessions/:name (renombrarla: recrea con el
+ * nombre nuevo y borra el viejo). El resto de rutas elige la sesión
  * con el parámetro `session`. Así un mismo servidor maneja varios números a la vez
  * y cada consumidor (p.ej. cada tienda del APK) indica de qué sesión salen sus
  * mensajes.
@@ -135,6 +137,32 @@ app.post('/sessions', async (req, res) => {
   try {
     await waha.ensureStarted(name);
     res.json({ ok: true, name });
+  } catch (err) {
+    res.status(502).json({ error: String(err) });
+  }
+});
+
+// Eliminar una sesión por completo (config + auth en WAHA) -> { ok, name }.
+// El número desaparece del listado; volver a usarlo exige crear la sesión y
+// re-escanear el QR. Si era la default, /connect o el próximo boot la recrean.
+app.delete('/sessions/:name', async (req, res) => {
+  try {
+    await waha.deleteSession(req.params.name);
+    res.json({ ok: true, name: req.params.name });
+  } catch (err) {
+    res.status(502).json({ error: String(err) });
+  }
+});
+
+// Renombrar una sesión -> { ok, oldName, newName }. WAHA no renombra nativamente:
+// se recrea con el nombre nuevo y se borra el viejo (NO preserva la vinculación;
+// si estaba logueada hay que re-escanear el QR). 400 si falta newName.
+app.patch('/sessions/:name', async (req, res) => {
+  const newName = (req.body && req.body.newName) || '';
+  if (!newName) return res.status(400).json({ error: 'newName es requerido' });
+  try {
+    await waha.renameSession(req.params.name, newName);
+    res.json({ ok: true, oldName: req.params.name, newName });
   } catch (err) {
     res.status(502).json({ error: String(err) });
   }

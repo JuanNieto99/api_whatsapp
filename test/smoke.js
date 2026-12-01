@@ -41,10 +41,12 @@ const waha = http.createServer((req, res) => {
     if (req.method === 'GET' && url === '/api/sessions') {
       return json(200, [{ name: 'default', status: sessionStatus }, ...createdSessions]);
     }
-    // Crear sesión
+    // Crear sesión (422 si el nombre ya existe, como WAHA real)
     if (req.method === 'POST' && url === '/api/sessions') {
-      createdSessions.push({ name: parsed && parsed.name, status: 'STARTING' });
-      return json(201, { name: parsed && parsed.name, status: 'STARTING' });
+      const nm = parsed && parsed.name;
+      if (createdSessions.some((s) => s.name === nm)) return json(422, { error: 'already exists' });
+      createdSessions.push({ name: nm, status: 'STARTING' });
+      return json(201, { name: nm, status: 'STARTING' });
     }
     // Estado de una sesión concreta (cualquier nombre)
     if (req.method === 'GET' && (m = url.match(/^\/api\/sessions\/([^/]+)$/))) {
@@ -52,6 +54,12 @@ const waha = http.createServer((req, res) => {
     }
     // start/stop/logout de una sesión concreta
     if (req.method === 'POST' && (m = url.match(/^\/api\/sessions\/([^/]+)\/(start|stop|logout)$/))) {
+      return json(200, { ok: true });
+    }
+    // Eliminar una sesión concreta (config + auth)
+    if (req.method === 'DELETE' && (m = url.match(/^\/api\/sessions\/([^/]+)$/))) {
+      const i = createdSessions.findIndex((s) => s.name === m[1]);
+      if (i >= 0) createdSessions.splice(i, 1);
       return json(200, { ok: true });
     }
     // QR de una sesión concreta
@@ -181,6 +189,78 @@ async function run() {
       body: JSON.stringify({}),
     });
     assert.strictEqual(r.status, 400);
+  });
+
+  await check('DELETE /sessions/:name -> { ok, name } y WAHA recibe el DELETE', async () => {
+    const r = await f('/sessions/tienda3', { method: 'DELETE' });
+    const j = await r.json();
+    assert.strictEqual(j.ok, true);
+    assert.strictEqual(j.name, 'tienda3');
+    const borrado = [...received].reverse()
+      .find((x) => x.method === 'DELETE' && x.url === '/api/sessions/tienda3');
+    assert.ok(borrado, 'WAHA debe recibir DELETE /api/sessions/tienda3');
+    const lista = await (await f('/sessions')).json();
+    assert.ok(!lista.sessions.some((s) => s.name === 'tienda3'), 'la sesión ya no debe listarse');
+  });
+
+  await check('DELETE /sessions/:name con nombre inválido -> error sin pegarle a WAHA', async () => {
+    const antes = received.length;
+    const r = await f('/sessions/nombre%20malo', { method: 'DELETE' });
+    assert.strictEqual(r.status, 502);
+    assert.strictEqual(received.length, antes, 'no debe llegar ningún request a WAHA');
+  });
+
+  await check('DELETE /sessions/:name sin credencial -> 401', async () => {
+    const r = await fetch(`${base}/sessions/tienda3`, { method: 'DELETE' });
+    assert.strictEqual(r.status, 401);
+  });
+
+  await check('PATCH /sessions/:name renombra: crea el nombre nuevo y borra el viejo', async () => {
+    const r = await f('/sessions/parasacar', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ newName: 'yarenombrada' }),
+    });
+    const j = await r.json();
+    assert.strictEqual(j.ok, true);
+    assert.strictEqual(j.oldName, 'parasacar');
+    assert.strictEqual(j.newName, 'yarenombrada');
+    const creado = [...received].reverse()
+      .find((x) => x.method === 'POST' && x.url === '/api/sessions' && x.body && x.body.name === 'yarenombrada');
+    assert.ok(creado, 'WAHA debe recibir POST create con el nombre nuevo');
+    const borrado = [...received].reverse()
+      .find((x) => x.method === 'DELETE' && x.url === '/api/sessions/parasacar');
+    assert.ok(borrado, 'WAHA debe recibir DELETE del nombre viejo');
+  });
+
+  await check('PATCH /sessions/:name a un nombre que ya existe -> 502 y NO borra el viejo', async () => {
+    const r = await f('/sessions/otra', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ newName: 'yarenombrada' }), // creada en el test anterior
+    });
+    assert.strictEqual(r.status, 502);
+    const borrado = [...received].reverse()
+      .find((x) => x.method === 'DELETE' && x.url === '/api/sessions/otra');
+    assert.ok(!borrado, 'no debe borrar el viejo si el nombre nuevo ya existe');
+  });
+
+  await check('PATCH /sessions/:name sin newName -> 400', async () => {
+    const r = await f('/sessions/x', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.strictEqual(r.status, 400);
+  });
+
+  await check('PATCH /sessions/:name sin credencial -> 401', async () => {
+    const r = await fetch(`${base}/sessions/x`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ newName: 'y' }),
+    });
+    assert.strictEqual(r.status, 401);
   });
 
   // ---- Caso B — sesión NO conectada ---------------------------------------

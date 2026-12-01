@@ -43,6 +43,8 @@ sigue pública y lo adjunta desde el navegador).
 | `/` | GET | Web UI (sesiones, QR, estado, envío, historial). Pública. |
 | `/sessions` | GET | `{ sessions: [{ name, status }] }` — lista las sesiones (números) con su estado. |
 | `/sessions` | POST | `{ name }` → crea/arranca una sesión. `{ ok: true, name }`. |
+| `/sessions/:name` | DELETE | Elimina la sesión por completo (config + auth en WAHA): desaparece del listado; volver a usarla exige crearla y re-escanear QR. `{ ok: true, name }`. |
+| `/sessions/:name` | PATCH | `{ newName }` → renombra (recrea con el nombre nuevo y borra el viejo; **no** preserva la vinculación). `{ ok: true, oldName, newName }`. `422` si `newName` ya existe. |
 | `/status` | GET | `{ ready: true|false }` (`ready` = sesión `WORKING`). `?session=`. |
 | `/qr` | GET | `{ qr: <dataURL PNG> }`; `404` si ya está conectado o sin QR. `?session=`. |
 | `/connect` | POST | Crea/arranca la sesión. `{ ok: true }`. `?session=`. |
@@ -88,7 +90,8 @@ node test/smoke.js   # smoke test de la fachada contra un WAHA simulado (sin Wha
 |---|---|---|
 | 1.0 | Migrar de whatsapp-web.js roto a fachada sobre WAHA + web UI | 🔨 Lista para deploy |
 | 1.1 | Multi-sesión (varios números) + auth de fachada opt-in | ✅ Desplegada (2026-11-03, chillones.lat) |
-| 1.2 | Login de admin + token obligatorio en toda la API | 🔨 Lista para deploy (pendiente commit de Juan + `git pull` y rebuild en el server) |
+| 1.2 | Login de admin + token obligatorio en toda la API | ✅ Desplegada (constatado 2026-12-01: chillones.lat responde 401 `login_requerido` sin credencial) |
+| 1.3 | Eliminar/renombrar sesiones + modals HTML + fix del QR (update WAHA) | 🚧 QR arreglado en prod (WAHA actualizado 2026-12-01); panel nuevo pendiente de commit/push de Juan + rebuild |
 
 ## Bitácora de iteraciones
 
@@ -326,5 +329,105 @@ Sin WhatsApp real (se verifica a mano tras el deploy). Sin migración de datos.
 #### Tests
 Suite: **test/auth.js 6/6** + **test/smoke.js 24/24** (antes 18). Sin migración de datos
 (auth.json se crea solo en el primer arranque).
+
+---
+
+### Iteración 1.3 — Eliminar sesiones + modals HTML propios en el panel
+
+| | |
+|---|---|
+| **Fecha** | 2026-12-01 |
+| **Estado** | 🔨 Lista para deploy — código completo (eliminar + modals + renombrar), tests **31/31 + 6/6**, verificación UI con Playwright. **WAHA ya actualizado en el server (QR operativo)**; falta commit/push de Juan + `git pull` y rebuild de `whatsapp-api` en el server para publicar el panel nuevo. |
+| **Objetivo** | Novedad reportada por Juan en `https://chillones.lat/`: (1) no se puede eliminar una sesión; (2) al crear una sesión no aparece el QR; (3) reemplazar los diálogos nativos del navegador (`confirm`/`prompt`/`alert`) por modals HTML propios más bonitos. **Agregado el 2026-12-01 (mismo día):** (4) poder **renombrar** una sesión; (5) **actualizar WAHA en el server** (fix del QR); (6) **desplegar** todo a producción. |
+
+#### Qué se hizo
+- **Eliminar sesiones (la función NO existía):** el panel solo tenía Detener/Cerrar sesión y la
+  fachada solo GET/POST `/sessions` — no había forma de sacar una sesión de la lista.
+  - [wahaClient.js](wahaClient.js): `deleteSession()` → `DELETE /api/sessions/{name}` de WAHA
+    (borra config + autenticación; 404 cuenta como éxito).
+  - [server.js](server.js): ruta `DELETE /sessions/:name` → `{ ok, name }` (nombre validado por
+    `sess()`; si se borra la default, `/connect` o el próximo boot la recrean).
+  - [public/index.html](public/index.html): botón **“Eliminar sesión”** (danger) en las acciones
+    de conexión, con modal de confirmación que avisa que la vinculación se pierde.
+- **Renombrar sesiones:** WAHA no renombra nativamente (el nombre es el identificador y la auth se
+  guarda bajo ese nombre), así que `renameSession()` en [wahaClient.js](wahaClient.js) lo hace
+  **recreando**: crea la sesión con el nombre nuevo (POST, aborta con 422 si ya existe) y borra la
+  vieja — **no** preserva la vinculación (una sesión logueada deberá re-escanear). Ruta
+  `PATCH /sessions/:name` `{ newName }` en [server.js](server.js); botón **“Renombrar”** + modal
+  (prellena el nombre actual, valida inline que no choque con otra sesión, avisa del re-escaneo).
+- **Modals HTML propios** en [public/index.html](public/index.html): mini-sistema `modal.confirm` /
+  `modal.prompt` / `modal.alert` (overlay con la estética del panel, animación con
+  `prefers-reduced-motion`, Escape/click-afuera = cancelar, validación inline en el prompt).
+  Reemplazan los 3 usos nativos: cerrar sesión, nueva sesión (antes `prompt`+`alert`) y rotar
+  token. Además la creación de sesión ahora **muestra el error de la API** si falla (antes se
+  ignoraba `r.ok` y quedaba en silencio).
+- **Estado real visible (parte UI del bug del QR):** el combo de sesiones muestra el estado cuando
+  no es WORKING (`Camila — FAILED`) y el panel distingue **FAILED** (“Falló la conexión… el motor
+  WAHA del servidor necesita actualización”) de “Esperando vinculación”. Antes una sesión FAILED
+  se veía como “QR no disponible por ahora” sin explicación. El poll de 3 s ahora refresca también
+  la lista (solo re-dibuja el combo si algo cambió, para no cerrárselo al usuario al abrirlo).
+
+#### Diagnóstico del QR que no aparece → RESUELTO (causa raíz en el SERVER, no en este código)
+- Evidencia en producción (2026-12-01): `GET /sessions` → **8 sesiones, casi todas `FAILED`**
+  (CAMILA, Camila, Camila2, camila2, TIENDA_JUAN_GUILLERMO, default) + `hola` en STARTING.
+  Una sesión **nueva y limpia** (`qrdiag1`) se quedaba pegada en `STARTING` indefinidamente y
+  nunca llegaba a `SCAN_QR_CODE` → `/qr` daba 404.
+- **Causa raíz CONFIRMADA por los logs de WAHA** (ya no es hipótesis): el engine NOWEB
+  (`@adiwajshing/baileys`, el paquete **viejo/deprecado**) entraba en loop
+  `connected to WA → attempting registration... → connection errored: Error: Connection
+  Failure → reconnecting` cada ~2 s. WhatsApp cortaba la conexión **en el paso de registro**
+  (donde se emite el QR), así que la sesión nunca producía QR. Imagen en uso: `noweb-arm`
+  bajada el **2026-09-01** (3 meses) → protocolo de WhatsApp ya la rechazaba.
+- **Fix aplicado (2026-12-01, vía SSH con autorización de Juan):** `docker compose pull waha`
+  (trajo la build del 2026-10-28) + `docker compose up -d` (recreó solo `waha`, las sesiones
+  del volumen se conservan). El tag `noweb-arm` es **flotante** → el pull trae el Baileys al día.
+- **Verificado tras el fix:** sesión nueva `qrtest2` hizo `STARTING → SCAN_QR_CODE` estable;
+  `/qr` → 200 con PNG 292×292 que un lector de QR decodifica a
+  `https://wa.me/settings/linked_devices#2@…` (QR de vinculación real de WhatsApp). Confirmado
+  además en el panel de producción con Playwright (sesión `demo_qr`, QR visible y escaneable).
+- **OJO impacto:** mientras todas las sesiones estuvieron FAILED, los envíos de TIENDA (web/APK)
+  estuvieron caídos. El motor ya genera QR; **falta que Juan vincule (escanee) la sesión que usa
+  TIENDA** para que los envíos vuelvan — ver Diferido.
+
+#### Decisiones tomadas (con el usuario)
+- **Juan (2026-12-01):** poder eliminar sesiones desde el panel y usar modals HTML propios en vez
+  de los del navegador (pedido explícito).
+- Eliminar usa `DELETE /sessions/:name` (REST, nombre validado) en lugar de sobrecargar
+  `?session=`; se permite eliminar cualquier sesión, incluida `default` (se recrea sola).
+- **Constancia de política:** trabajo hecho desde la sesión de TIENDA (Juan reportó ahí), contra
+  la regla "una carpeta por proyecto" — mismo esquema que las iteraciones 1.1b/1.2. Registrado
+  también en la bitácora de TIENDA (iteración 2.8).
+
+#### ⏳ Diferido — NO perder
+- ~~⏳ **Actualizar el motor WAHA en el server Oracle**~~ → **resuelto 2026-12-01** (ver
+  Diagnóstico): `docker compose pull waha` + `up -d`. El QR real ya funciona en producción.
+- ⏳ **Vincular la sesión que usa TIENDA y verificar envíos** — el motor ya da QR, pero ninguna
+  sesión está logueada (todas venían FAILED). Juan debe entrar al panel, crear/seleccionar la
+  sesión que TIENDA usa para enviar (confirmar cuál: `default` o un nombre propio) y **escanear
+  el QR con el teléfono**; luego hacer una venta/cobro de prueba para confirmar el envío.
+- ⏳ **Limpieza de sesiones basura en producción** (CAMILA/Camila/Camila2/camila2/hola/…) — se
+  puede hacer desde el panel **una vez desplegado** el botón Eliminar de esta iteración (hoy el
+  panel de producción aún corre el código viejo, sin DELETE). Las de diagnóstico de hoy
+  (`qrdiag1`, `qrtest2`) ya se borraron directo en WAHA; `demo_qr` quedó para que Juan la escanee.
+- ⏳ **`levantar_mi_app.sh` sigue sin commitear** — ya está copiado en la raíz del repo (untracked);
+  falta decidir ubicación (`despliegue/`) y commitearlo. Heredado de la 1.2.
+- ⏳ **Rotar el token de producción** — quedó expuesto en esta sesión de diagnóstico (y las
+  credenciales del panel siguen siendo las default del equipo). Tras el deploy, cambiar la
+  contraseña desde Configuración de TIENDA y rotar el token desde el panel.
+
+#### Verificación end-to-end
+- Local (mock de WAHA + Playwright): login → crear sesión con el modal (valida nombre inline,
+  muestra error de API) → QR real escaneable (QR de prueba generado con `qrcode`, decodificado
+  con jsQR) → **renombrar** (`vieja-failed` → `camila_oficial`, verificado en la lista) →
+  eliminar con confirmación → desaparece del listado. Capturas de los modals OK.
+- Producción (`chillones.lat`, 2026-12-01): tras actualizar WAHA, sesión nueva llega a
+  `SCAN_QR_CODE` y el panel muestra el **QR real de WhatsApp** (decodifica a
+  `wa.me/settings/linked_devices`). Verificado con Playwright (sesión `demo_qr`).
+- Pendiente tras el deploy del panel (código de esta iteración): confirmar eliminar/renombrar/
+  modals en el panel de producción, y que Juan vincule la sesión de TIENDA + envío de prueba.
+
+#### Tests
+Suite: **test/smoke.js 31/31** (24 previos + 3 DELETE + 4 PATCH/rename) + **test/auth.js 6/6**.
+Sin migración.
 
 ---
