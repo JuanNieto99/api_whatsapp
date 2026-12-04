@@ -147,6 +147,50 @@ async function run() {
     assert.strictEqual(sent.body.file.data, Buffer.from('PNGDATA').toString('base64'));
   });
 
+  // ---- "Botones" = links en el texto (buttons.js) -------------------------
+  await check('/send-message con buttons -> sendText recibe el texto compuesto (negrita + URLs)', async () => {
+    const fd = new FormData();
+    fd.append('number', '573001234567');
+    fd.append('message', '¿Confirmás tu pedido?');
+    fd.append('buttons', JSON.stringify([
+      { text: '✅ Sí', url: 'https://tienda.lat/si' },
+      { text: '❌ No', url: 'https://tienda.lat/no' },
+    ]));
+    const r = await f('/send-message', { method: 'POST', body: fd });
+    assert.strictEqual((await r.json()).ok, true);
+    assert.strictEqual(
+      lastTo('/api/sendText').body.text,
+      '¿Confirmás tu pedido?\n\n*✅ Sí*\nhttps://tienda.lat/si\n\n*❌ No*\nhttps://tienda.lat/no'
+    );
+  });
+
+  await check('/send-message sin message pero con buttons -> envía solo el bloque (no 400)', async () => {
+    const fd = new FormData();
+    fd.append('number', '573001234567');
+    fd.append('buttons', JSON.stringify([{ text: 'Pagar', url: 'https://tienda.lat/pay' }]));
+    const r = await f('/send-message', { method: 'POST', body: fd });
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(lastTo('/api/sendText').body.text, '*Pagar*\nhttps://tienda.lat/pay');
+  });
+
+  await check('/send-message (imagen + buttons) -> el caption lleva el bloque', async () => {
+    const fd = new FormData();
+    fd.append('number', '573001234567');
+    fd.append('message', 'mirá');
+    fd.append('buttons', JSON.stringify([{ text: 'Abrir', url: 'https://a.lat/o' }]));
+    fd.append('file', new Blob([Buffer.from('PNGDATA')], { type: 'image/png' }), 'p.png');
+    const r = await f('/send-message', { method: 'POST', body: fd });
+    assert.strictEqual((await r.json()).id, 'img_1');
+    assert.strictEqual(lastTo('/api/sendImage').body.caption, 'mirá\n\n*Abrir*\nhttps://a.lat/o');
+  });
+
+  await check('/send-message-get con buttons -> sendText recibe el texto compuesto', async () => {
+    const buttons = encodeURIComponent(JSON.stringify([{ text: 'Sí', url: 'https://a.lat/x' }]));
+    const r = await f(`/send-message-get?number=573001234567&message=hola&buttons=${buttons}`);
+    assert.strictEqual((await r.json()).ok, true);
+    assert.strictEqual(lastTo('/api/sendText').body.text, 'hola\n\n*Sí*\nhttps://a.lat/x');
+  });
+
   await check('/send-message-get (texto, con session) -> sendText', async () => {
     const r = await f('/send-message-get?number=573009999999&message=ping&session=tienda2');
     const j = await r.json();

@@ -92,6 +92,7 @@ node test/smoke.js   # smoke test de la fachada contra un WAHA simulado (sin Wha
 | 1.1 | Multi-sesión (varios números) + auth de fachada opt-in | ✅ Desplegada (2026-11-03, chillones.lat) |
 | 1.2 | Login de admin + token obligatorio en toda la API | ✅ Desplegada (constatado 2026-12-01: chillones.lat responde 401 `login_requerido` sin credencial) |
 | 1.3 | Eliminar/renombrar sesiones + modals HTML + fix del QR (update WAHA) | 🚧 QR arreglado en prod (WAHA actualizado 2026-12-01); panel nuevo pendiente de commit/push de Juan + rebuild |
+| 1.4 | "Botones" con link externo en los mensajes (links en texto) | 🔨 Lista para deploy — código completo y testeado; falta commit/push de Juan + checkout selectivo y rebuild en el server |
 
 ## Bitácora de iteraciones
 
@@ -401,14 +402,22 @@ Suite: **test/auth.js 6/6** + **test/smoke.js 24/24** (antes 18). Sin migración
 #### ⏳ Diferido — NO perder
 - ~~⏳ **Actualizar el motor WAHA en el server Oracle**~~ → **resuelto 2026-12-01** (ver
   Diagnóstico): `docker compose pull waha` + `up -d`. El QR real ya funciona en producción.
-- ⏳ **Vincular la sesión que usa TIENDA y verificar envíos** — el motor ya da QR, pero ninguna
-  sesión está logueada (todas venían FAILED). Juan debe entrar al panel, crear/seleccionar la
-  sesión que TIENDA usa para enviar (confirmar cuál: `default` o un nombre propio) y **escanear
-  el QR con el teléfono**; luego hacer una venta/cobro de prueba para confirmar el envío.
-- ⏳ **Limpieza de sesiones basura en producción** (CAMILA/Camila/Camila2/camila2/hola/…) — se
-  puede hacer desde el panel **una vez desplegado** el botón Eliminar de esta iteración (hoy el
-  panel de producción aún corre el código viejo, sin DELETE). Las de diagnóstico de hoy
-  (`qrdiag1`, `qrtest2`) ya se borraron directo en WAHA; `demo_qr` quedó para que Juan la escanee.
+- ~~⏳ **Desplegar el panel nuevo (eliminar/renombrar/modals)**~~ → **resuelto 2026-12-01**:
+  commit `377943b` de Juan → `git pull` + `docker compose up -d --build whatsapp-api` en el
+  server; verificado con Playwright en `chillones.lat` (botones + modal propio renderizan).
+- ⏳ **Fix de persistencia de `auth.json` — commit aparte, PENDIENTE DE DEPLOY** — ver Problemas.
+  El volumen del compose se corrigió a `/usr/src/app/data` (local), falta commit/push de Juan +
+  `git pull` y recreate de `whatsapp-api`. Al desplegarlo, **antes** de recrear copiar el
+  auth.json vivo para no rotar el token: en el server
+  `sudo docker cp whatsapp-api:/usr/src/app/data/auth.json ~/api_whatsapp/data/auth.json` y
+  `sudo chown` si hace falta; luego `docker compose up -d`.
+- ⏳ **Vincular la sesión que usa TIENDA y verificar envíos** — el motor ya da QR. Al reiniciar
+  WAHA, **`Camila` y `demo_qr` quedaron en `WORKING`** (alguien escaneó): confirmar cuál usa
+  TIENDA para enviar (`default` o nombre propio), vincularla si no lo está, y hacer una
+  venta/cobro de prueba.
+- ⏳ **Limpieza de sesiones basura en producción** (CAMILA/Camila2/camila2/hola/…) — ya se puede
+  desde el panel (botón Eliminar ya desplegado). Las de diagnóstico (`qrdiag1`, `qrtest2`) se
+  borraron directo en WAHA; `demo_qr` quedó WORKING (si alguien la escaneó, decidir si se usa o se borra).
 - ⏳ **`levantar_mi_app.sh` sigue sin commitear** — ya está copiado en la raíz del repo (untracked);
   falta decidir ubicación (`despliegue/`) y commitearlo. Heredado de la 1.2.
 - ⏳ **Rotar el token de producción** — quedó expuesto en esta sesión de diagnóstico (y las
@@ -423,11 +432,79 @@ Suite: **test/auth.js 6/6** + **test/smoke.js 24/24** (antes 18). Sin migración
 - Producción (`chillones.lat`, 2026-12-01): tras actualizar WAHA, sesión nueva llega a
   `SCAN_QR_CODE` y el panel muestra el **QR real de WhatsApp** (decodifica a
   `wa.me/settings/linked_devices`). Verificado con Playwright (sesión `demo_qr`).
-- Pendiente tras el deploy del panel (código de esta iteración): confirmar eliminar/renombrar/
-  modals en el panel de producción, y que Juan vincule la sesión de TIENDA + envío de prueba.
+- Producción — panel nuevo (2026-12-01, tras `git pull` + rebuild de `whatsapp-api`): el panel
+  muestra los botones **Renombrar** y **Eliminar sesión** y abre el **modal HTML propio** (ya no
+  el `prompt`/`confirm` del navegador); footer con `DELETE`/`PATCH /sessions/:name`. Verificado
+  con Playwright (login + modal Renombrar). Rutas vivas por curl: `PATCH` sin `newName` → 400.
+
+#### Problemas encontrados y solución
+- **`auth.json` no persistía → token y contraseña se reseteaban en cada recreate del contenedor.**
+  Síntoma: tras el rebuild de `whatsapp-api`, el token de API cambió (los consumidores con el
+  token viejo → 401) y la contraseña volvió a la default. Causa raíz: **ruta del volumen mal
+  mapeada** en [docker-compose.yml](docker-compose.yml). El `WORKDIR` del Dockerfile es
+  `/usr/src/app`, así que `auth.js` escribe en `/usr/src/app/data/auth.json`
+  (`AUTH_DIR = __dirname/data`), pero el compose montaba `./data:/app/data` → `auth.json` caía en
+  la capa efímera del contenedor (`find` lo halló en `/usr/src/app/data`, fuera del volumen) y se
+  perdía al recrear. Evidencia: host `./data` vacío; dentro del contenedor `/app/data` vacío y
+  escribible (el proceso corre como root), auth.json real en `/usr/src/app/data`. **Fix:** volumen
+  → `./data:/usr/src/app/data` (commit aparte; ver Diferido para el deploy sin rotar el token).
+  No es bloqueante hoy (TIENDA re-loguea solo ante 401, iteración 2.5), pero toda restart/recreate
+  rotaba el token hasta aplicarlo.
 
 #### Tests
 Suite: **test/smoke.js 31/31** (24 previos + 3 DELETE + 4 PATCH/rename) + **test/auth.js 6/6**.
 Sin migración.
 
 ---
+
+### Iteración 1.4 — "Botones" con link externo en los mensajes (links en texto)
+
+| | |
+|---|---|
+| **Fecha** | 2026-12-04 |
+| **Estado** | 🔨 Lista para deploy — código completo y testeado; falta commit/push de Juan + checkout selectivo y rebuild de `whatsapp-api` en el server. |
+| **Objetivo** | Pedido de Juan: que los mensajes puedan llevar "botones" que al tocarlos vayan a un link externo, con la cantidad que se quiera (ej. Sí/No/Cancelar). Diseño en [docs/superpowers/specs/2026-12-04-botones-link-externo-whatsapp-design.md](docs/superpowers/specs/2026-12-04-botones-link-externo-whatsapp-design.md). |
+
+#### Qué se hizo
+- **[buttons.js](buttons.js) (nuevo):** módulo puro que emula botones como **links en el texto**
+  (WhatsApp vuelve las URL tocables solas). `parseButtons` (acepta string JSON o array, descarta
+  los de URL no http(s) o texto vacío, sin tope de cantidad), `composeMessage(message, buttons)`
+  (anexa cada botón como `*etiqueta*` + URL debajo, separados por línea en blanco), `isValidUrl`.
+- **[server.js](server.js):** `/send-message` y `/send-message-get` ganan el campo **opcional**
+  `buttons`; si viene, se anexa el bloque al `message`/`caption` antes de `sendText`/`sendMedia`.
+  **Retrocompatible:** sin `buttons`, el contrato es idéntico al anterior. No se tocó
+  `wahaClient.js` ni WAHA.
+- **Tests:** [test/buttons.js](test/buttons.js) nuevo (14/14) + 4 casos nuevos en
+  [test/smoke.js](test/smoke.js).
+
+#### Por qué links en texto y no botones nativos
+- WhatsApp **eliminó los botones interactivos nativos para clientes NO oficiales**; Baileys
+  (engine NOWEB) los deprecó el 2026-08-14. Por esa vía llegan rotos/como texto y suben el riesgo
+  de baneo. Los links en texto son 100% confiables y cumplen "tocar → ir al link". Botones nativos
+  garantizados solo con la API oficial de Meta (de pago) — fuera de alcance.
+
+#### Decisiones tomadas (con el usuario)
+- **Juan (2026-12-04):** solo la API (sin tocar TIENDA ni el panel por ahora); formato emoji +
+  etiqueta en negrita + URL; URLs inválidas se descartan y se manda el resto; sin tope de botones.
+
+#### ⏳ Diferido — NO perder
+- ⏳ **Validación "que pega contra el back" (Sí/No rastreable)** — Juan pidió que al tocar Sí/No el
+  link registre el tap en el back sin que el usuario lo note (redirección/página limpia). Requiere
+  un endpoint nuevo tipo `GET /r` (registra el tap + redirige). Pendiente de confirmar 2 decisiones
+  (qué ve el usuario; dónde/ cómo valida el back). NO se codeó todavía.
+- ⏳ **Prueba real en el teléfono de Juan (+57 304 616 5127)** — bloqueada por: (1) deploy, (2) que
+  haya una sesión de WhatsApp WORKING en prod (estaban FAILED en la 1.3/2.8).
+- ⏳ **Integración en TIENDA** (pasar `buttons` desde los envíos reales: cobro, venta, recordatorio)
+  — fuera de alcance de esta iteración por pedido de Juan.
+
+#### Tests
+Suite: **test/buttons.js 14/14** (nuevo) + **test/smoke.js** TODO OK (los previos + 4 nuevos de
+buttons) + **test/auth.js 6/6**. Sintaxis OK en server.js/buttons.js/smoke.js. Sin migración.
+
+#### Notas de deploy (IMPORTANTE)
+- Desplegar **solo el código** con checkout selectivo (NO `git pull` ciego): en el server hay un
+  cambio de volumen staged sin desplegar (`./data:/usr/src/app/data`, iteración 1.3) con el ⏳
+  gotcha del token. El checkout selectivo de `server.js` + `buttons.js` evita arrastrarlo.
+- Constancia de política: la feature pertenece a este repo pero se diseñó/codeó desde la sesión de
+  TIENDA por pedido de Juan (misma excepción a "una carpeta por proyecto" que las iteraciones
+  anteriores). ⏳ Pendiente: registro cruzado en la bitácora de TIENDA.

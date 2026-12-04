@@ -42,6 +42,7 @@ const cors = require('cors');
 const multer = require('multer');
 const waha = require('./wahaClient');
 const auth = require('./auth');
+const { composeMessage } = require('./buttons');
 
 const app = express();
 app.use(cors());
@@ -228,8 +229,10 @@ app.post('/logout', async (req, res) => {
 app.post('/send-message', upload.single('file'), async (req, res) => {
   const { number, message } = req.body;
   const session = getSession(req);
+  // "Botones" = links en el texto (ver buttons.js): se anexan al mensaje/caption.
+  const text = composeMessage(message, req.body.buttons);
   if (!number) return res.status(400).json({ error: 'number es requerido' });
-  if (!message && !req.file) return res.status(400).json({ error: 'message o file es requerido' });
+  if (!text && !req.file) return res.status(400).json({ error: 'message, buttons o file es requerido' });
 
   try {
     if (!(await waha.isReady(session))) {
@@ -246,10 +249,10 @@ app.post('/send-message', upload.single('file'), async (req, res) => {
           filename: req.file.originalname,
           data: req.file.buffer.toString('base64'),
         },
-        message
+        text
       );
     } else {
-      id = await waha.sendText(session, chatId, message);
+      id = await waha.sendText(session, chatId, text);
     }
     res.json({ ok: true, id });
   } catch (err) {
@@ -262,8 +265,10 @@ app.post('/send-message', upload.single('file'), async (req, res) => {
 app.get('/send-message-get', async (req, res) => {
   const { number, message, file, fileName, fileType } = req.query;
   const session = getSession(req);
+  // "Botones" = links en el texto (ver buttons.js): se anexan al mensaje/caption.
+  const text = composeMessage(message, req.query.buttons);
   if (!number) return res.status(400).json({ error: 'number es requerido' });
-  if (!message && !file) return res.status(400).json({ error: 'message o file es requerido' });
+  if (!text && !file) return res.status(400).json({ error: 'message, buttons o file es requerido' });
 
   try {
     if (!(await waha.isReady(session))) {
@@ -276,10 +281,10 @@ app.get('/send-message-get', async (req, res) => {
         session,
         chatId,
         { mimetype: fileType || 'application/octet-stream', filename: fileName || 'file', data: file },
-        message
+        text
       );
     } else {
-      id = await waha.sendText(session, chatId, message);
+      id = await waha.sendText(session, chatId, text);
     }
     res.json({ ok: true, id });
   } catch (err) {
